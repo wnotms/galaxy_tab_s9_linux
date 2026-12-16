@@ -9,6 +9,7 @@ import struct
 import subprocess
 
 HERE = Path(__file__).resolve().parent
+INIT = HERE.parent / 'initramfs'
 DT = 0x180000
 RD = 0x2cc0000
 LINUX = 0x2e00000
@@ -59,20 +60,23 @@ LINUX_R4_IMAGE_SHA = '2d25851a2b7b10b46c3d8ad9c7e3d7ac1863ad903d5bd62c4560a80247
 LINUX_R4_DTB_SHA = 'b8d31c5c5c7e7a546873887cd905b93a3a46014bcdba5415143d92df335e8e16'
 
 def init_script(touch, uuid):
-    script = (HERE/'tf-init.sh').read_text()
+    script = (INIT/'tf-init.sh').read_text()
     check(script.count('expected=@TF_UUID@') == 1 and re.fullmatch('[0-9a-f]{32}', uuid),
           'Invalid TF UUID binding')
     script = script.replace('@TF_UUID@', uuid)
     if touch:
         marker = 'for dir in dev proc sys run; do'
         check(script.count(marker)==1, 'Missing pre-handoff hook')
-        script = script.replace(marker, (HERE/'tf-touch.sh').read_text()+'\n'+marker)
+        script = script.replace(marker, (INIT/'tf-touch.sh').read_text()+'\n'+marker)
     return script.encode()
 
-def initramfs(tmp, archive, touch=False, userns=False):
-    cpio = subprocess.check_output(['lz4', '-dc'], input=archive)
-    bb = subprocess.check_output(['cpio', '-i', '--quiet', '--to-stdout', 'bin/busybox'],
-                                 input=cpio, cwd=tmp)
+def initramfs(tmp, archive, touch=False, userns=False, busybox=None):
+    if busybox is None:
+        cpio = subprocess.check_output(['lz4', '-dc'], input=archive)
+        bb = subprocess.check_output(['cpio', '-i', '--quiet', '--to-stdout', 'bin/busybox'],
+                                     input=cpio, cwd=tmp)
+    else:
+        bb = busybox.read_bytes()
     check(sha(bb) == BUSYBOX, 'Unexpected ARM64 BusyBox')
     exe = tmp / 'busybox'
     exe.write_bytes(bb)
@@ -152,7 +156,7 @@ def pack_image(raw):
 
 
 class Dual:
-    def __init__(self,tmp,bundle,android,touch=False,compact=False,userns=False,timed=False,word=False,icache=False,linux_r1=False,linux_r2=False,linux_r3=False,linux_r4=False,linux_r4_lp=False):
+    def __init__(self,tmp,bundle,android,touch=False,compact=False,userns=False,timed=False,word=False,icache=False,linux_r1=False,linux_r2=False,linux_r3=False,linux_r4=False,linux_r4_lp=False,*,busybox=None):
         self.word = word
         self.icache = icache
         self.linux_r1 = linux_r1
@@ -162,11 +166,15 @@ class Dual:
         self.linux_r4_lp = linux_r4_lp
         check(not icache or word,'I-cache mode needs word LZ4 desktop')
         check(not word or (compact and timed and userns),'Word decoder needs timed compressed desktop')
-        inputs = {k:(bundle/k).read_bytes() for k in PINS}
+        if busybox is not None:
+            check(linux_r4 or linux_r4_lp, 'Standalone BusyBox requires Stage 4')
+            inputs = {'cmdline.txt': (INIT/'cmdline.txt').read_bytes()}
+        else:
+            inputs = {k:(bundle/k).read_bytes() for k in PINS}
+            self.image = inputs['Image']
+            dtb_bytes = inputs['sm8550-samsung-gts9wifi.dtb']
         for k,v in inputs.items():
             check(sha(v)==PINS[k], 'Unverified Linux bundle member: '+k)
-        self.image = inputs['Image']
-        dtb_bytes = inputs['sm8550-samsung-gts9wifi.dtb']
         if linux_r4 or linux_r4_lp:
             check(compact and timed and word and icache, 'Stage 4 Linux requires compact I-cache LZ4 layout')
             self.image = (LINUX_R4_DIR/'Image').read_bytes()
@@ -268,7 +276,8 @@ class Dual:
         check(RD % 4096 == 0 and LINUX % 0x200000 == 0 and
               len(self.image) % 64 == 0 and RD - 0x1ff000 >= 0x200000,
               'Unsafe relocation alignment or bounds')
-        self.ramdisk = initramfs(tmp, inputs['initramfs.img'], False if (linux_r1 or linux_r2 or linux_r3 or linux_r4 or linux_r4_lp) else touch, userns)
+        external_touch = touch and not (linux_r1 or linux_r2 or linux_r3 or linux_r4 or linux_r4_lp)
+        self.ramdisk = initramfs(tmp, inputs.get('initramfs.img'), external_touch, userns, busybox)
         check(0x200000+struct.unpack_from('<Q',android,16)[0] <= RD and
               RD+len(self.ramdisk)<=LINUX and self.runtime<=0x6000000,
               'Dual payload does not fit its reserved slots')

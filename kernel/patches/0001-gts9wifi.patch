@@ -1,0 +1,849 @@
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 1c86e7e98..d030a9f0a 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -473,3 +473,6 @@ x1p64100-microsoft-denali-el2-dtbs	:= x1p64100-microsoft-denali.dtb x1-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= x1p64100-microsoft-denali.dtb x1p64100-microsoft-denali-el2.dtb
+ x1p42100-microsoft-sp12in-el2-dtbs	:= x1p42100-microsoft-sp12in.dtb x1-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= x1p42100-microsoft-sp12in.dtb x1p42100-microsoft-sp12in-el2.dtb
++
++dtb-$(CONFIG_ARCH_QCOM) += sm8550-samsung-gts9wifi.dtb
++DTC_FLAGS_sm8550-samsung-gts9wifi := -@
+diff --git a/arch/arm64/boot/dts/qcom/sm8550.dtsi b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+index 0e701e709..c5d78b564 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8550.dtsi
+@@ -33,7 +33,8 @@ / {
+ 	#address-cells = <2>;
+ 	#size-cells = <2>;
+ 
+-	chosen { };
++	/* This label is required by Samsung ABL to apply a DTBO. */
++	qcom_tzlog: chosen { };
+ 
+ 	clocks {
+ 		xo_board: xo-board {
+@@ -386,7 +387,10 @@ cluster_sleep_1: cluster-sleep-1 {
+ 	};
+ 
+ 	firmware {
+-		scm: scm {
++		/*
++		 * Samsung ABL also expects qcom_scm across warm resets.
++		 */
++		qcom_scm: scm: scm {
+ 			compatible = "qcom,scm-sm8550", "qcom,scm";
+ 			qcom,dload-mode = <&tcsr 0x19000>;
+ 			interconnects = <&aggre2_noc MASTER_CRYPTO QCOM_ICC_TAG_ALWAYS
+@@ -7191,7 +7195,7 @@ trip-point2 {
+ 		};
+ 	};
+ 
+-	timer {
++	arch_timer: timer {
+ 		compatible = "arm,armv8-timer";
+ 		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW 0>,
+ 			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW 0>,
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 161b360bf..9b21272a4 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2254,7 +2254,8 @@ int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto err_mmio;
+ 	}
+ 
+-	if (!device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME)) {
++	if (!device_link_add(gmu->dev, gmu->cxpd,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS)) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+ 	}
+@@ -2440,7 +2441,8 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto err_mmio;
+ 	}
+ 
+-	link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
++	link = device_link_add(gmu->dev, gmu->cxpd,
++			       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+ 	if (!link) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 4dcbd9b99..0f1c20ca7 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1082,7 +1082,8 @@ static int msm_dp_display_probe_tail(struct device *dev)
+ 	if (IS_ERR(dp->next_bridge)) {
+ 		ret = PTR_ERR(dp->next_bridge);
+ 		dp->next_bridge = NULL;
+-		if (dp->is_edp || ret != -ENODEV)
++		if (dp->is_edp ||
++		    (ret != -ENODEV && ret != -EPROBE_DEFER))
+ 			return ret;
+ 	}
+ 
+@@ -1547,6 +1548,21 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+ 	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 	u32 hpd_link_status = 0;
+ 
++	if (READ_ONCE(msm_dp_bridge->defer_hpd_until_resume)) {
++		if (!READ_ONCE(msm_dp_bridge->deferred_hpd_pending) ||
++		    status == connector_status_connected)
++			WRITE_ONCE(msm_dp_bridge->deferred_hpd_status, status);
++		WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, true);
++		drm_dbg_dp(dp->drm_dev,
++			   "deferring Type-C DP HPD status=%d until first resume\n",
++			   status);
++		return;
++	}
++
++	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending) &&
++	    cancel_delayed_work(&msm_dp_bridge->deferred_hpd_work))
++		WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, false);
++
+ 	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
+ 		DRM_ERROR("failed to pm_runtime_resume\n");
+ 		return;
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+index c1e4147bf..3daaca8f3 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -3,11 +3,15 @@
+  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/jiffies.h>
++#include <linux/property.h>
+ #include <linux/string_choices.h>
++#include <linux/suspend.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_bridge_connector.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+ 
+ #include "msm_drv.h"
+@@ -288,6 +292,52 @@ static const struct drm_bridge_funcs msm_edp_bridge_ops = {
+ 	.debugfs_init = msm_edp_bridge_debugfs_init,
+ };
+ 
++static void msm_dp_bridge_deferred_hpd_work(struct work_struct *work)
++{
++	struct msm_dp_bridge *msm_dp_bridge =
++		container_of(to_delayed_work(work), struct msm_dp_bridge,
++			     deferred_hpd_work);
++	struct device *dev = &msm_dp_bridge->msm_dp_display->pdev->dev;
++	enum drm_connector_status status;
++
++	if (!READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
++		return;
++
++	status = READ_ONCE(msm_dp_bridge->deferred_hpd_status);
++	WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, false);
++
++	dev_info(dev,
++		 "replaying deferred Type-C DP HPD status=%d after first resume\n",
++		 status);
++	msm_dp_bridge_hpd_notify(&msm_dp_bridge->bridge, NULL, status);
++}
++
++static int msm_dp_bridge_pm_notifier(struct notifier_block *notifier,
++				     unsigned long action, void *unused)
++{
++	struct msm_dp_bridge *msm_dp_bridge =
++		container_of(notifier, struct msm_dp_bridge, pm_notifier);
++
++	if (action != PM_POST_SUSPEND ||
++	    !READ_ONCE(msm_dp_bridge->defer_hpd_until_resume))
++		return NOTIFY_DONE;
++
++	WRITE_ONCE(msm_dp_bridge->defer_hpd_until_resume, false);
++	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
++		schedule_delayed_work(&msm_dp_bridge->deferred_hpd_work,
++				      msecs_to_jiffies(3000));
++
++	return NOTIFY_OK;
++}
++
++static void msm_dp_bridge_unregister_pm_notifier(void *data)
++{
++	struct msm_dp_bridge *msm_dp_bridge = data;
++
++	unregister_pm_notifier(&msm_dp_bridge->pm_notifier);
++	cancel_delayed_work_sync(&msm_dp_bridge->deferred_hpd_work);
++}
++
+ int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+ 		   struct drm_encoder *encoder, bool yuv_supported)
+ {
+@@ -306,6 +356,32 @@ int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
+ 	bridge = &msm_dp_bridge->bridge;
+ 	bridge->type = msm_dp_display->connector_type;
+ 	bridge->ycbcr_420_allowed = yuv_supported;
++	/*
++	 * Keep the DP controller's firmware node on the terminal bridge.  The
++	 * bridge connector then exposes the same fwnode to out-of-band Type-C
++	 * HPD notifications on systems where HPD is carried only by USB-PD.
++	 */
++	bridge->of_node = msm_dp_display->pdev->dev.of_node;
++
++	if (!msm_dp_display->is_edp &&
++	    device_property_read_bool(&msm_dp_display->pdev->dev,
++				      "qcom,defer-hpd-until-first-resume")) {
++		INIT_DELAYED_WORK(&msm_dp_bridge->deferred_hpd_work,
++				  msm_dp_bridge_deferred_hpd_work);
++		msm_dp_bridge->pm_notifier.notifier_call =
++			msm_dp_bridge_pm_notifier;
++		msm_dp_bridge->defer_hpd_until_resume = true;
++
++		rc = register_pm_notifier(&msm_dp_bridge->pm_notifier);
++		if (rc)
++			return rc;
++
++		rc = devm_add_action_or_reset(dev->dev,
++				msm_dp_bridge_unregister_pm_notifier,
++				msm_dp_bridge);
++		if (rc)
++			return rc;
++	}
+ 
+ 	/*
+ 	 * Many ops only make sense for DP. Why?
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.h b/drivers/gpu/drm/msm/dp/dp_drm.h
+index da412c788..cb9c43ad0 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.h
++++ b/drivers/gpu/drm/msm/dp/dp_drm.h
+@@ -6,6 +6,8 @@
+ #ifndef _DP_DRM_H_
+ #define _DP_DRM_H_
+ 
++#include <linux/notifier.h>
++#include <linux/workqueue.h>
+ #include <linux/types.h>
+ #include <drm/drm_bridge.h>
+ 
+@@ -15,6 +17,11 @@
+ struct msm_dp_bridge {
+ 	struct drm_bridge bridge;
+ 	struct msm_dp *msm_dp_display;
++	struct notifier_block pm_notifier;
++	struct delayed_work deferred_hpd_work;
++	enum drm_connector_status deferred_hpd_status;
++	bool defer_hpd_until_resume;
++	bool deferred_hpd_pending;
+ };
+ 
+ #define to_dp_bridge(x)     container_of((x), struct msm_dp_bridge, bridge)
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 67fc67134..42ca6c711 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -922,6 +922,17 @@ config DRM_PANEL_SAMSUNG_S6E88A0_AMS452EF01
+ 	select DRM_MIPI_DSI
+ 	select VIDEOMODE_HELPERS
+ 
++config DRM_PANEL_SAMSUNG_ANA38407
++	tristate "Samsung AMSA10FA01 (Anapass ANA38407) panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	help
++	  Say Y or M here if you want to enable support for the Samsung
++	  AMSA10FA01 (Anapass ANA38407 DDIC) 2560x1600 command-mode panel as
++	  fitted to the Galaxy Tab S9 Wi-Fi (SM-X710, gts9wifi).
++
+ config DRM_PANEL_SAMSUNG_ATNA33XC20
+ 	tristate "Samsung ATNA33XC20 eDP panel"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 3b523cf37..901a2b3bb 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -88,6 +88,7 @@ obj-$(CONFIG_DRM_PANEL_RENESAS_R69328) += panel-renesas-r69328.o
+ obj-$(CONFIG_DRM_PANEL_RONBO_RB070D30) += panel-ronbo-rb070d30.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS581VF01) += panel-samsung-ams581vf01.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS639RQ08) += panel-samsung-ams639rq08.o
++obj-$(CONFIG_DRM_PANEL_SAMSUNG_ANA38407) += panel-samsung-ana38407.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_ATNA33XC20) += panel-samsung-atna33xc20.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_DB7430) += panel-samsung-db7430.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_LD9040) += panel-samsung-ld9040.o
+diff --git a/drivers/input/keyboard/Kconfig b/drivers/input/keyboard/Kconfig
+index d8c64f333..11c6a251a 100644
+--- a/drivers/input/keyboard/Kconfig
++++ b/drivers/input/keyboard/Kconfig
+@@ -768,4 +768,11 @@ config KEYBOARD_CYPRESS_SF
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called cypress-sf.
+ 
++config KEYBOARD_SAMSUNG_POGO
++	tristate "Samsung X710 pogo keyboard"
++	depends on I2C && OF && GPIOLIB && REGULATOR
++	help
++	  Native input driver for the STM32-powered EF-DX710 Slim keyboard.
++	  Supports hotplug and key events without Samsung Android frameworks.
++
+ endif
+diff --git a/drivers/input/keyboard/Makefile b/drivers/input/keyboard/Makefile
+index 60bb7baf8..d270b76b0 100644
+--- a/drivers/input/keyboard/Makefile
++++ b/drivers/input/keyboard/Makefile
+@@ -71,3 +71,5 @@ obj-$(CONFIG_KEYBOARD_TEGRA)		+= tegra-kbc.o
+ obj-$(CONFIG_KEYBOARD_TM2_TOUCHKEY)	+= tm2-touchkey.o
+ obj-$(CONFIG_KEYBOARD_TWL4030)		+= twl4030_keypad.o
+ obj-$(CONFIG_KEYBOARD_XTKBD)		+= xtkbd.o
++
++obj-$(CONFIG_KEYBOARD_SAMSUNG_POGO) += keyboard-samsung-pogo.o
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3..11521109c 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1414,4 +1414,12 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112b.
+ 
++config TOUCHSCREEN_FTS1BA90A
++	tristate "STMicroelectronics FTS1BA90A touchscreen"
++	depends on OF && I2C
++
++config TOUCHSCREEN_WACOM_WEZ01
++	tristate "Wacom WEZ01 S Pen digitizer"
++	depends on OF && I2C
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de833..f11fc339f 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -119,3 +119,5 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_FTS1BA90A)	+= fts1ba90a.o
++obj-$(CONFIG_TOUCHSCREEN_WACOM_WEZ01)	+= wacom-wez01.o
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007f9..9eb8ff3e9 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -1813,4 +1813,15 @@ config VIDEO_MAX96717
+ 
+ endmenu
+ 
++config VIDEO_HI1337_GTS9U
++	tristate "Hynix HI1337 camera sensor driver (shared S9/S9 Ultra)"
++	depends on I2C && VIDEO_DEV
++	depends on MEDIA_CONTROLLER
++	depends on OF
++
++config VIDEO_DW9808_VCM
++	tristate "DW9808 lens voice coil support"
++	depends on I2C && VIDEO_DEV
++	depends on MEDIA_CONTROLLER
++
+ endif # VIDEO_DEV
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd5724..1ac7f3044 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -174,3 +174,5 @@ obj-$(CONFIG_VIDEO_VPX3220) += vpx3220.o
+ obj-$(CONFIG_VIDEO_WM8739) += wm8739.o
+ obj-$(CONFIG_VIDEO_WM8775) += wm8775.o
+ obj-$(CONFIG_VIDEO_INTEL_CVS) += cvs/
++obj-$(CONFIG_VIDEO_HI1337_GTS9U)	+= hi1337_gts9u.o
++obj-$(CONFIG_VIDEO_DW9808_VCM)		+= dw9808_vcm.o
+diff --git a/drivers/phy/phy-nxp-ptn3222.c b/drivers/phy/phy-nxp-ptn3222.c
+index 6cb79b5c4..dad11e8e8 100644
+--- a/drivers/phy/phy-nxp-ptn3222.c
++++ b/drivers/phy/phy-nxp-ptn3222.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2024, Linaro Limited
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+@@ -12,18 +13,28 @@
+ #include <linux/regulator/consumer.h>
+ 
+ #define NUM_SUPPLIES 2
++#define PTN3222_MAX_INIT_CELLS 16
+ 
+ struct ptn3222 {
+ 	struct i2c_client *client;
+ 	struct phy *phy;
++	struct regmap *regmap;
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data *supplies;
++	u32 init_seq[PTN3222_MAX_INIT_CELLS];
++	int init_seq_count;
++};
++
++static const struct regmap_config ptn3222_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
+ };
+ 
+ static int ptn3222_init(struct phy *phy)
+ {
+ 	struct ptn3222 *ptn3222 = phy_get_drvdata(phy);
+-	int ret;
++	int i, ret;
+ 
+ 	ret = regulator_bulk_enable(NUM_SUPPLIES, ptn3222->supplies);
+ 	if (ret)
+@@ -31,7 +42,29 @@ static int ptn3222_init(struct phy *phy)
+ 
+ 	gpiod_set_value_cansleep(ptn3222->reset_gpio, 0);
+ 
++	if (!ptn3222->init_seq_count)
++		return 0;
++
++	/* Samsung waits for the repeater after reset before programming it. */
++	usleep_range(4000, 5000);
++	for (i = 0; i < ptn3222->init_seq_count; i += 2) {
++		/* The board DT stores each pair as value, register. */
++		ret = regmap_write(ptn3222->regmap,
++				   ptn3222->init_seq[i + 1],
++				   ptn3222->init_seq[i]);
++		if (ret)
++			goto err_disable;
++	}
++
++	dev_info(&ptn3222->client->dev, "applied %d register overrides\n",
++		 ptn3222->init_seq_count / 2);
++
+ 	return 0;
++
++err_disable:
++	gpiod_set_value_cansleep(ptn3222->reset_gpio, 1);
++	regulator_bulk_disable(NUM_SUPPLIES, ptn3222->supplies);
++	return ret;
+ }
+ 
+ static int ptn3222_exit(struct phy *phy)
+@@ -64,13 +97,36 @@ static int ptn3222_probe(struct i2c_client *client)
+ 	struct device *dev = &client->dev;
+ 	struct phy_provider *phy_provider;
+ 	struct ptn3222 *ptn3222;
+-	int ret;
++	int count, ret;
+ 
+ 	ptn3222 = devm_kzalloc(dev, sizeof(*ptn3222), GFP_KERNEL);
+ 	if (!ptn3222)
+ 		return -ENOMEM;
+ 
+ 	ptn3222->client = client;
++	ptn3222->regmap = devm_regmap_init_i2c(client, &ptn3222_regmap_config);
++	if (IS_ERR(ptn3222->regmap))
++		return dev_err_probe(dev, PTR_ERR(ptn3222->regmap),
++				     "failed to initialize regmap\n");
++
++	count = of_property_count_u32_elems(dev->of_node,
++					    "qcom,param-override-seq");
++	/* Always say what the driver sees: whether the board's overrides arrive
++	 * at probe time is exactly what the bring-up report has to show. */
++	dev_info(dev, "repeater %pOFn: %d override cells\n", dev->of_node, count);
++	if (count > 0) {
++		if (count > PTN3222_MAX_INIT_CELLS || count % 2)
++			return dev_err_probe(dev, -EINVAL,
++					     "invalid register override sequence\n");
++
++		ret = of_property_read_u32_array(dev->of_node,
++						 "qcom,param-override-seq",
++						 ptn3222->init_seq, count);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to read register overrides\n");
++		ptn3222->init_seq_count = count;
++	}
+ 
+ 	ptn3222->reset_gpio = devm_gpiod_get_optional(dev, "reset",
+ 						      GPIOD_OUT_HIGH);
+diff --git a/drivers/phy/phy-snps-eusb2.c b/drivers/phy/phy-snps-eusb2.c
+index af4fa17ac..e173e7dea 100644
+--- a/drivers/phy/phy-snps-eusb2.c
++++ b/drivers/phy/phy-snps-eusb2.c
+@@ -372,6 +372,8 @@ static int qcom_snps_eusb2_hsphy_init(struct phy *p)
+ 				    CMN_CTRL_OVERRIDE_EN, CMN_CTRL_OVERRIDE_EN);
+ 
+ 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_UTMI_CTRL5, POR, POR);
++	/* Match Samsung SM8550 sequencing before enabling the PHY. */
++	usleep_range(10, 20);
+ 
+ 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_HS_PHY_CTRL_COMMON0,
+ 				    PHY_ENABLE | RETENABLEN, PHY_ENABLE | RETENABLEN);
+@@ -391,7 +393,7 @@ static int qcom_snps_eusb2_hsphy_init(struct phy *p)
+ 
+ 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_CFG_CTRL_1,
+ 				    PHY_CFG_PLL_CPBIAS_CNTRL_MASK,
+-				    FIELD_PREP(PHY_CFG_PLL_CPBIAS_CNTRL_MASK, 0x0));
++				    FIELD_PREP(PHY_CFG_PLL_CPBIAS_CNTRL_MASK, 0x1));
+ 
+ 	snps_eusb2_hsphy_write_mask(phy->base, QCOM_USB_PHY_CFG_CTRL_4,
+ 				    PHY_CFG_PLL_INT_CNTRL_MASK,
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+index da83358c9..8c33b6d90 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -5805,6 +5805,17 @@ static int qmp_pcie_power_on(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The GCC PIPE source muxes power up selecting the PHY output and no
++	 * mainline code switches them, but Samsung's X710 boot chain parks
++	 * PCIe0's mux on the XO reference (the register reads PHY_MUX_REF_SRC,
++	 * 19.2 MHz).  With the mux parked the MAC-PHY PIPE interface is dead and
++	 * the LTSSM never performs receiver detection, so the WCN endpoint
++	 * is never found.  ULONG_MAX is the clk-regmap-phy-mux sentinel for
++	 * "select the PHY source", propagated by the branch's CLK_SET_RATE_PARENT.
++	 */
++	clk_set_rate(qmp->pipe_clks[0].clk, ULONG_MAX);
++
+ 	if (!skip_reset) {
+ 		ret = reset_control_deassert(qmp->nocsr_reset);
+ 		if (ret) {
+diff --git a/drivers/power/sequencing/pwrseq-qcom-wcn.c b/drivers/power/sequencing/pwrseq-qcom-wcn.c
+index 1e893565b..ba1471cef 100644
+--- a/drivers/power/sequencing/pwrseq-qcom-wcn.c
++++ b/drivers/power/sequencing/pwrseq-qcom-wcn.c
+@@ -14,6 +14,7 @@
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/pwrseq/provider.h>
++#include <linux/soc/qcom/qcom_aoss.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+ 
+@@ -24,6 +25,7 @@ struct pwrseq_qcom_wcn_pdata {
+ 	unsigned int gpio_enable_delay_ms;
+ 	const struct pwrseq_target_data **targets;
+ 	bool has_vddio; /* separate VDD IO regulator */
++	bool cold_reset_wlan;
+ 	int (*match)(struct pwrseq_device *pwrseq, struct device *dev);
+ };
+ 
+@@ -382,6 +384,7 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn6855_of_data = {
+ 	.pwup_delay_ms = 50,
+ 	.gpio_enable_delay_ms = 5,
+ 	.targets = pwrseq_qcom_wcn6855_targets,
++	.cold_reset_wlan = true,
+ };
+ 
+ static const char *const pwrseq_wcn7850_vregs[] = {
+@@ -399,6 +402,7 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7850_of_data = {
+ 	.num_vregs = ARRAY_SIZE(pwrseq_wcn7850_vregs),
+ 	.pwup_delay_ms = 100,
+ 	.targets = pwrseq_qcom_wcn_targets,
++	.cold_reset_wlan = true,
+ };
+ 
+ static int pwrseq_qcom_wcn_match_regulator(struct pwrseq_device *pwrseq,
+@@ -454,6 +458,37 @@ static int pwrseq_qcom_wcn3990_match(struct pwrseq_device *pwrseq,
+ 	return pwrseq_qcom_wcn_match_regulator(pwrseq, dev, "vdd-1.8-xo-supply");
+ }
+ 
++/*
++ * Samsung's cnss2 programs the AOP WLAN PDC resources through the QMP mailbox
++ * before the first WCN power-on.  The X910/X710 FDT carries a qcom,pdc_init_table
++ * that enables the baseband PDC resource and the RF rail votes; without them
++ * the WCN PMU never completes its power handshake and the PCIe receivers stay
++ * undetected.  Boards opt in with a qcom,qmp phandle plus qcom,wlan-pdc-init
++ * strings; everything else is skipped silently.
++ */
++static int pwrseq_qcom_wcn_program_wlan_pdc(struct device *dev)
++{
++	struct property *prop;
++	struct qmp *qmp;
++	const char *msg;
++
++	if (!of_property_present(dev->of_node, "qcom,qmp"))
++		return 0;
++
++	qmp = qmp_get(dev);
++	if (IS_ERR(qmp))
++		return dev_err_probe(dev, PTR_ERR(qmp),
++				     "Failed to get the AOP QMP mailbox\n");
++
++	of_property_for_each_string(dev->of_node, "qcom,wlan-pdc-init",
++				    prop, msg)
++		qmp_send(qmp, "%s", msg);
++
++	qmp_put(qmp);
++
++	return 0;
++}
++
+ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -502,6 +537,15 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(ctx->wlan_gpio),
+ 				     "Failed to get the WLAN enable GPIO\n");
+ 
++	/*
++	 * Samsung's WCN sleep state drives WLAN_EN low, but ABL/recovery can
++	 * hand Linux an already-high pin while the PMU rails are unsequenced.
++	 * Settle briefly after GPIOD_OUT_LOW so the normal regulator -> clock
++	 * -> WLAN_EN sequence starts from a known state.
++	 */
++	if (ctx->pdata->cold_reset_wlan)
++		usleep_range(5000, 10000);
++
+ 	ctx->xo_clk_gpio = devm_gpiod_get_optional(dev, "xo-clk",
+ 						   GPIOD_OUT_LOW);
+ 	if (IS_ERR(ctx->xo_clk_gpio))
+@@ -513,6 +557,10 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(ctx->clk),
+ 				     "Failed to get the reference clock\n");
+ 
++	ret = pwrseq_qcom_wcn_program_wlan_pdc(dev);
++	if (ret)
++		return ret;
++
+ 	memset(&config, 0, sizeof(config));
+ 
+ 	config.parent = dev;
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index b89ef40df..64fbb7a53 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1202,4 +1202,14 @@ config MACSMC_POWER
+ 
+ 	  Say Y or M here if you have an Apple Silicon based Mac.
+ 
++config BATTERY_SM5714
++	tristate "Silicon Mitus SM5714 charger and fuel gauge"
++	depends on I2C
++	depends on IIO
++
++config CHARGER_SM5440_DIRECT
++	tristate "Silicon Mitus SM5440 direct charger for Samsung SM-X710"
++	depends on I2C
++	depends on BATTERY_SM5714
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..e304ba80e 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -135,3 +135,5 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_BATTERY_SM5714)		+= sm5714_battery.o
++obj-$(CONFIG_CHARGER_SM5440_DIRECT)	+= sm5440_direct.o
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 2b524154d..2d1ba69b8 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -289,6 +289,18 @@ config QCOM_PBS
+ 	  This module provides the APIs to the client drivers that wants to send the
+ 	  PBS trigger event to the PBS RAM.
+ 
++config SAMSUNG_GTS9WIFI_SEC_LOG
++	bool "Samsung SM-X710 persistent early console"
++	depends on ARCH_QCOM
++	help
++	  Store the kernel console in the Samsung sec_log_buf reserved-memory
++	  ring used by the bootloader and recovery.  This is a bring-up aid for
++	  the Galaxy Tab S9 Wi-Fi (SM-X710): after a warm reset, its TWRP
++	  recovery can expose the previous mainline printk stream as
++	  /proc/last_kmsg.
++
++	  Say Y only for the SM-X710 bring-up kernel.
++
+ endif
+ 
+ # Options selected by other drivers from different subsystems must be outside
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index 798643be3..33574f6fa 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -41,3 +41,4 @@ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
+ obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
++obj-$(CONFIG_SAMSUNG_GTS9WIFI_SEC_LOG) += samsung-gts9wifi-sec-log.o
+diff --git a/drivers/usb/typec/mux/Kconfig b/drivers/usb/typec/mux/Kconfig
+index 6dd8f961b..2af006296 100644
+--- a/drivers/usb/typec/mux/Kconfig
++++ b/drivers/usb/typec/mux/Kconfig
+@@ -96,3 +96,9 @@ config TYPEC_MUX_WCD939X_USBSS
+ 	  If compiled as a module, the module will be named wcd939x-usbss.
+ 
+ endmenu
++
++config TYPEC_MUX_PS5169
++	tristate "Parade PS5169 Type-C redriver"
++	depends on I2C
++	depends on TYPEC
++	depends on USB_ROLE_SWITCH
+diff --git a/drivers/usb/typec/mux/Makefile b/drivers/usb/typec/mux/Makefile
+index b4f599eb5..e8550791a 100644
+--- a/drivers/usb/typec/mux/Makefile
++++ b/drivers/usb/typec/mux/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_TYPEC_MUX_PS883X)		+= ps883x.o
+ obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
+ obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
+ obj-$(CONFIG_TYPEC_MUX_WCD939X_USBSS)	+= wcd939x-usbss.o
++obj-$(CONFIG_TYPEC_MUX_PS5169)		+= ps5169.o
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+index 00baa7503..f9614c86f 100644
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -91,4 +91,10 @@ config TYPEC_QCOM_PMIC
+ 	  This driver enables Type-C role switching, orientation, Alternate
+ 	  mode and Power Delivery support both for VBUS and VCONN.
+ 
++config TYPEC_SM5714
++	tristate "Silicon Mitus SM5714 USB Type-C and PD controller"
++	depends on I2C
++	depends on TYPEC_TCPM
++	depends on BATTERY_SM5714
++
+ endif # TYPEC_TCPM
+diff --git a/drivers/usb/typec/tcpm/Makefile b/drivers/usb/typec/tcpm/Makefile
+index 7a8cad0c0..35a39f810 100644
+--- a/drivers/usb/typec/tcpm/Makefile
++++ b/drivers/usb/typec/tcpm/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_TYPEC_TCPCI_MT6370)	+= tcpci_mt6370.o
+ obj-$(CONFIG_TYPEC_TCPCI_MAXIM)		+= tcpci_maxim.o
+ tcpci_maxim-y				+= tcpci_maxim_core.o maxim_contaminant.o
+ obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom/
++obj-$(CONFIG_TYPEC_SM5714)		+= sm5714_usbpd.o
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 06692feb6..bc276f74c 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -4203,10 +4203,31 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
+ 		 */
+ 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
+ 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
++			u16 header = le16_to_cpu(msg->header);
++			int ret;
++
++			/*
++			 * A charge-through dock can remain Source/UFP while
++			 * this sink reboots. Adopt DFP when the TCPC has
++			 * explicitly opted into that board-specific recovery.
++			 */
++			if (port->tcpc->adopt_retained_source_ufp &&
++			    port->pwr_role == TYPEC_SINK &&
++			    port->data_role == TYPEC_DEVICE &&
++			    (header & PD_HEADER_PWR_ROLE) &&
++			    !(header & PD_HEADER_DATA_ROLE)) {
++				tcpm_log(port,
++					 "Adopting DFP for retained Source/UFP partner");
++				ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
++						     TYPEC_SINK, TYPEC_HOST);
++				if (!ret)
++					goto process_message;
++			}
+ 			tcpm_log(port,
+ 				 "Data role mismatch, initiating error recovery");
+ 			tcpm_set_state(port, ERROR_RECOVERY, 0);
+ 		} else {
++process_message:
+ 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
+ 				tcpm_pd_ext_msg_request(port, msg);
+ 			else if (cnt)
+@@ -5212,7 +5233,9 @@ static void tcpm_src_detach(struct tcpm_port *port)
+ 
+ static int tcpm_snk_attach(struct tcpm_port *port)
+ {
++	enum typec_data_role data_role = tcpm_data_role_for_sink(port);
+ 	int ret;
++	bool retained_dfp;
+ 
+ 	if (port->attached)
+ 		return 0;
+@@ -5224,8 +5247,18 @@ static int tcpm_snk_attach(struct tcpm_port *port)
+ 
+ 	tcpm_enable_auto_vbus_discharge(port, true);
+ 
++	retained_dfp = port->tcpc->adopt_retained_source_ufp &&
++		       data_role == TYPEC_DEVICE &&
++		       port->tcpc->consume_retained_sink_dfp &&
++		       port->tcpc->consume_retained_sink_dfp(port->tcpc);
++	if (retained_dfp) {
++		tcpm_log(port,
++			 "Restoring DFP for retained Source/UFP attachment");
++		data_role = TYPEC_HOST;
++	}
++
+ 	ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
+-			     TYPEC_SINK, tcpm_data_role_for_sink(port));
++			     TYPEC_SINK, data_role);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -6128,7 +6161,9 @@ static void run_state_machine(struct tcpm_port *port)
+ 		if (port->pd_capable)
+ 			tcpm_set_charge(port, false);
+ 		tcpm_set_roles(port, port->self_powered, TYPEC_STATE_USB, TYPEC_SINK,
+-			       tcpm_data_role_for_sink(port));
++			       port->tcpc->adopt_retained_source_ufp &&
++			       port->data_role == TYPEC_HOST ?
++			       TYPEC_HOST : tcpm_data_role_for_sink(port));
+ 		/*
+ 		 * VBUS may or may not toggle, depending on the adapter.
+ 		 * If it doesn't toggle, transition to SNK_HARD_RESET_SINK_ON
+diff --git a/include/linux/usb/tcpm.h b/include/linux/usb/tcpm.h
+index 93079450b..f26d6c976 100644
+--- a/include/linux/usb/tcpm.h
++++ b/include/linux/usb/tcpm.h
+@@ -134,6 +134,20 @@ enum tcpm_transmit_type {
+ struct tcpc_dev {
+ 	struct fwnode_handle *fwnode;
+ 
++	/*
++	 * The partner may retain Source/UFP across a host reboot. Allow TCPM
++	 * to recover as Sink/DFP when that retained role is observed in the
++	 * first SOP reply.
++	 */
++	bool adopt_retained_source_ufp;
++
++	/*
++	 * Return true once when the controller retained a Sink/DFP role over a
++	 * reboot.  This lets an opt-in TCPM port restore the matching data role
++	 * before a still-powered Source/UFP dock sends any PD message.
++	 */
++	bool (*consume_retained_sink_dfp)(struct tcpc_dev *dev);
++
+ 	int (*init)(struct tcpc_dev *dev);
+ 	int (*get_vbus)(struct tcpc_dev *dev);
+ 	int (*get_current_limit)(struct tcpc_dev *dev);
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 4d48e1012..233bdab5a 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -265,10 +265,21 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 			return ret;
+ 
+ 		if (data->priv->codec_dai_fmt) {
+-			ret = snd_soc_dai_set_fmt(codec_dai,
+-						  data->priv->codec_dai_fmt);
+-			if (ret && ret != -ENOTSUPP)
+-				return ret;
++			int i;
++
++			for_each_rtd_codec_dais(rtd, i, codec_dai) {
++				ret = snd_soc_dai_set_fmt(codec_dai,
++							  data->priv->codec_dai_fmt);
++				if (ret && ret != -ENOTSUPP)
++					return ret;
++				if (!data->priv->codec_sysclk_set) {
++					ret = snd_soc_dai_set_sysclk(codec_dai, 0,
++								     bclk_freq,
++								     SND_SOC_CLOCK_IN);
++					if (ret && ret != -ENOTSUPP)
++						return ret;
++				}
++			}
+ 		}
+ 
+ 		if (data->priv->mi2s_mclk_enable) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../android-handoff"
+cd "$(dirname "$0")/../bootloader"
 tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/compact" "$tmp/word"; rmdir -- "$tmp"' EXIT
 python3 -B test-init.py
