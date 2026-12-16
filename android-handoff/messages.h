@@ -1,0 +1,13 @@
+#ifndef X710_MESSAGES_H
+#define X710_MESSAGES_H
+enum message {
+    NORMAL, UNAVAILABLE, OFFLINE,
+#ifdef DUAL_BOOT
+    BAD_LOAD, BAD_TREE, BAD_PAYLOAD,
+#endif
+#ifdef RECOVERY_MENU
+    BAD_RECOVERY,
+#endif
+    MESSAGE_COUNT
+};
+#endif

@@ -1,0 +1,166 @@
+#!/bin/sh
+# Galaxy Tab S9 (SM8550 / SM-X710) Power & Android-Style EAS/UCLAMP Scheduler Manager
+# Usage: gts9-power [status | boot | power-saver | balanced | performance]
+set -eu
+
+CONF=/etc/gts9-power-profile
+CGROUP_ROOT=/sys/fs/cgroup
+
+write_if() {
+    val="$1"
+    path="$2"
+    if [ -w "$path" ]; then
+        printf '%s' "$val" > "$path" 2>/dev/null || true
+    fi
+}
+
+sync_sm8550_rails() {
+    # Unblock SM8550 RPMHPD voltage rails & NoC/DDR interconnects stuck at INT_MAX boot proxy
+    # due to unbound unused DT nodes (1dfa000.crypto, a9c000.serial).
+    # Kernel dd.c state_synced_store uses strcmp("1", buf) so NO trailing newline.
+    for sup in \
+        17a00000.rsc:power-controller \
+        interconnect-1 \
+        interconnect-0 \
+        1600000.interconnect \
+        1700000.interconnect \
+        24100000.interconnect; do
+        p="/sys/bus/platform/devices/$sup/state_synced"
+        if [ -w "$p" ] && [ "$(cat "$p" 2>/dev/null || echo 1)" = "0" ]; then
+            printf '1' > "$p" 2>/dev/null || true
+        fi
+    done
+}
+
+set_cpuidle_teo() {
+    if grep -qw teo /sys/devices/system/cpu/cpuidle/available_governors 2>/dev/null; then
+        write_if "teo" /sys/devices/system/cpu/cpuidle/current_governor
+    fi
+}
+
+set_uclamp_group() {
+    cg="$1"
+    umin="$2"
+    umax="$3"
+    [ -d "$cg" ] || return 0
+    write_if "$umin" "$cg/cpu.uclamp.min"
+    write_if "$umax" "$cg/cpu.uclamp.max"
+}
+
+apply_profile() {
+    prof="$1"
+    case "$prof" in
+        power-saver)
+            p0_max=1555200; p3_max=1785600; p7_max=1708800
+            p0_rl=8000;     p3_rl=10000;    p7_rl=12000
+            gpu_max=401000000
+            sys_umax=25;    usr_umax=55;    shell_umin=10
+            aspm=powersave
+            ;;
+        balanced)
+            p0_max=2016000; p3_max=2323200; p7_max=2476800
+            p0_rl=4000;     p3_rl=6000;     p7_rl=8000
+            gpu_max=550000000
+            sys_umax=40;    usr_umax=85;    shell_umin=12
+            aspm=powersave
+            ;;
+        performance)
+            p0_max=2016000; p3_max=2803200; p7_max=2956800
+            p0_rl=1000;     p3_rl=2000;     p7_rl=2000
+            gpu_max=680000000
+            sys_umax=65;    usr_umax=max;   shell_umin=15
+            aspm=default
+            ;;
+        *)
+            echo "Usage: $0 [status | boot | power-saver | balanced | performance]" >&2
+            exit 1
+            ;;
+    esac
+
+    # Ensure schedutil + EAS + TEO
+    set_cpuidle_teo
+    write_if "1" /proc/sys/kernel/sched_energy_aware
+
+    # CPU policies (SM8550: 0-2 Little, 3-6 Mid, 7 Prime)
+    write_if "schedutil" /sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+    write_if "schedutil" /sys/devices/system/cpu/cpufreq/policy3/scaling_governor
+    write_if "schedutil" /sys/devices/system/cpu/cpufreq/policy7/scaling_governor
+
+    write_if "$p0_max" /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq
+    write_if "$p3_max" /sys/devices/system/cpu/cpufreq/policy3/scaling_max_freq
+    write_if "$p7_max" /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq
+
+    write_if "$p0_rl" /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us
+    write_if "$p3_rl" /sys/devices/system/cpu/cpufreq/policy3/schedutil/rate_limit_us
+    write_if "$p7_rl" /sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us
+
+    # GPU (Adreno 740)
+    write_if "$gpu_max" /sys/class/devfreq/3d00000.gpu/max_freq
+
+    # Android-style cgroup2 UCLAMP tiers:
+    # - system.slice capped so background daemons stay on Little cores & never wake Cortex-X3
+    # - user.slice capped according to active profile
+    # - GNOME Shell compositor gets a small uclamp.min floor for smooth 120Hz touch animations
+    set_uclamp_group "$CGROUP_ROOT/system.slice" "0" "$sys_umax"
+    set_uclamp_group "$CGROUP_ROOT/user.slice" "0" "$usr_umax"
+    for ug in "$CGROUP_ROOT"/user.slice/user-*.slice; do
+        [ -d "$ug" ] && set_uclamp_group "$ug" "0" "$usr_umax"
+    done
+    for sg in "$CGROUP_ROOT"/user.slice/user-*.slice/user@*.service/session.slice/org.gnome.Shell@wayland.service; do
+        [ -d "$sg" ] && set_uclamp_group "$sg" "$shell_umin" "$usr_umax"
+    done
+
+    # PCIe ASPM, Wi-Fi power save & WoWLAN MHI M3 fast resume (cuts wake latency by ~1.5s)
+    write_if "$aspm" /sys/module/pcie_aspm/parameters/policy
+    if command -v iw >/dev/null 2>&1; then
+        for w in $(iw dev 2>/dev/null | awk '/Interface/{print $2}'); do
+            iw dev "$w" set power_save on 2>/dev/null || true
+        done
+        for phy in /sys/class/ieee80211/phy*; do
+            [ -d "$phy" ] && iw "$(basename "$phy")" wowlan enable magic-packet 2>/dev/null || true
+        done
+    fi
+
+    printf '%s\n' "$prof" > "$CONF"
+}
+
+show_status() {
+    prof=$(cat "$CONF" 2>/dev/null || echo "unset")
+    echo "Profile: $prof (cpuidle=$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null), aspm=$(cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null))"
+    for p in policy0 policy3 policy7; do
+        d="/sys/devices/system/cpu/cpufreq/$p"
+        echo "  $p: cur=$(cat $d/scaling_cur_freq) max=$(cat $d/scaling_max_freq) rl=$(cat $d/schedutil/rate_limit_us 2>/dev/null)us"
+    done
+    echo "  gpu: cur=$(cat /sys/class/devfreq/3d00000.gpu/cur_freq 2>/dev/null) max=$(cat /sys/class/devfreq/3d00000.gpu/max_freq 2>/dev/null)"
+    echo "  uclamp system.slice=$(cat $CGROUP_ROOT/system.slice/cpu.uclamp.max 2>/dev/null) user.slice=$(cat $CGROUP_ROOT/user.slice/cpu.uclamp.max 2>/dev/null)"
+    echo "  sync_state: rpmhpd=$(cat /sys/bus/platform/devices/17a00000.rsc:power-controller/state_synced 2>/dev/null) ddr_icc=$(cat /sys/bus/platform/devices/interconnect-1/state_synced 2>/dev/null)"
+    BAT=/sys/class/power_supply/sm5714-battery
+    if [ -d "$BAT" ]; then
+        echo "  battery: $(cat $BAT/capacity)% $(cat $BAT/status) curr=$(cat $BAT/current_now)uA volt=$(cat $BAT/voltage_now)uV temp=$(cat $BAT/temp)"
+    fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    boot)
+        sync_sm8550_rails
+        saved=$(tr -d ' \t\r\n' < "$CONF" 2>/dev/null || echo "balanced")
+        case "$saved" in
+            power-saver|balanced|performance) ;;
+            *) saved="balanced" ;;
+        esac
+        apply_profile "$saved"
+        ;;
+    power-saver|balanced|performance)
+        sync_sm8550_rails
+        apply_profile "$cmd"
+        show_status
+        ;;
+    *)
+        echo "Usage: $0 [status | boot | power-saver | balanced | performance]" >&2
+        exit 1
+        ;;
+esac

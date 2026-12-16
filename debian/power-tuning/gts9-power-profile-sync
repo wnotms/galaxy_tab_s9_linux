@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Event-driven bridge syncing GNOME power-profiles-daemon with gts9-power (0% idle CPU)."""
+import subprocess
+import sys
+import time
+from gi.repository import Gio, GLib
+
+BUS_NAME = "org.freedesktop.UPower.PowerProfiles"
+OBJ_PATH = "/org/freedesktop/UPower/PowerProfiles"
+IFACE = "org.freedesktop.UPower.PowerProfiles"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+VALID = {"power-saver", "balanced", "performance"}
+
+
+def apply_profile(profile: str):
+    if profile not in VALID:
+        return
+    try:
+        subprocess.run(["/usr/local/sbin/gts9-power", profile], check=False)
+    except Exception as e:
+        print(f"gts9-power-profile-sync: apply failed: {e}", file=sys.stderr, flush=True)
+
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    # Wait briefly for power-profiles-daemon if starting concurrently at boot
+    for _ in range(10):
+        try:
+            res = bus.call_sync(
+                BUS_NAME,
+                OBJ_PATH,
+                PROPS_IFACE,
+                "Get",
+                GLib.Variant("(ss)", (IFACE, "ActiveProfile")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            profile = res.unpack()[0]
+            apply_profile(profile)
+            break
+        except Exception:
+            time.sleep(1)
+
+    def on_signal(_conn, _sender, _path, _iface, _signal, params):
+        try:
+            iface_name, changed, _invalidated = params.unpack()
+            if iface_name == IFACE and "ActiveProfile" in changed:
+                apply_profile(changed["ActiveProfile"])
+        except Exception as e:
+            print(f"gts9-power-profile-sync: signal error: {e}", file=sys.stderr, flush=True)
+
+    bus.signal_subscribe(
+        BUS_NAME,
+        PROPS_IFACE,
+        "PropertiesChanged",
+        OBJ_PATH,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_signal,
+    )
+
+    loop = GLib.MainLoop()
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Smart Android-style power-key handler for Galaxy Tab S9 (SM-X710).
+
+Eliminates ALL two-press wake races:
+- Watches Mutter's PowerSaveMode continuously (no race between key-down waking GNOME and key-up!).
+- If screen was blanked (PowerSaveMode != 0) or JUST woke from blanking (< 1.5s ago):
+  short press keeps the screen ON instead of suspending.
+- If screen has been ON (>= 1.5s): short press triggers real s2idle deep sleep.
+- If tablet was in s2idle: kernel IRQ 22 wakes it and resume grace ignores the waking key event.
+- Long press (>= 1.2s): ignored (PMIC hardware reset stays in charge).
+"""
+import glob
+import os
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+EV_KEY = 0x01
+KEY_POWER = 116
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+RESUME_STAMP = "/run/gts9-last-resume-boot"
+SUSPENDING_FLAG = "/run/gts9-suspending"
+LONG_PRESS_SEC = 1.2
+RESUME_GRACE_SEC = 1.5
+WAKE_FROM_BLANK_GRACE_SEC = 1.5
+
+_state_lock = threading.Lock()
+_psm = 0
+_last_woke_from_blank = 0.0
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def find_pwrkey_dev():
+    for ev in sorted(glob.glob("/dev/input/event*")):
+        name_path = f"/sys/class/input/{os.path.basename(ev)}/device/name"
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                if f.read().strip() == "pmic_pwrkey":
+                    return ev
+        except OSError:
+            continue
+    return None
+
+
+def _update_psm(new_val: int):
+    global _psm, _last_woke_from_blank
+    with _state_lock:
+        if _psm != 0 and new_val == 0:
+            _last_woke_from_blank = time.monotonic()
+        _psm = new_val
+
+
+def query_psm_once():
+    try:
+        out = subprocess.check_output(
+            [
+                "su", "-", "ms", "-c",
+                "XDG_RUNTIME_DIR=/run/user/1000 "
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+                "busctl --user get-property org.gnome.Mutter.DisplayConfig "
+                "/org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig "
+                "PowerSaveMode",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            text=True,
+        ).strip()
+        parts = out.split()
+        if len(parts) >= 2:
+            val = int(parts[-1])
+            _update_psm(val)
+            return val
+    except Exception:
+        pass
+    return 0
+
+
+def set_power_save_mode_on():
+    subprocess.Popen(
+        [
+            "su", "-", "ms", "-c",
+            "XDG_RUNTIME_DIR=/run/user/1000 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+            "busctl --user set-property org.gnome.Mutter.DisplayConfig "
+            "/org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig "
+            "PowerSaveMode i 0",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def psm_monitor_loop():
+    """Continuously track org.gnome.Mutter.DisplayConfig PowerSaveMode via D-Bus signal."""
+    while True:
+        query_psm_once()
+        try:
+            proc = subprocess.Popen(
+                [
+                    "su", "-", "ms", "-c",
+                    "XDG_RUNTIME_DIR=/run/user/1000 "
+                    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+                    "dbus-monitor --session "
+                    "\"type='signal',interface='org.freedesktop.DBus.Properties',"
+                    "member='PropertiesChanged',path='/org/gnome/Mutter/DisplayConfig'\"",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            expect_psm_val = False
+            for line in proc.stdout:
+                if '"PowerSaveMode"' in line:
+                    expect_psm_val = True
+                elif expect_psm_val:
+                    m = re.search(r"int32\s+(-?\d+)", line)
+                    if m:
+                        val = int(m.group(1))
+                        _update_psm(val)
+                        expect_psm_val = False
+            proc.wait()
+        except Exception:
+            pass
+        time.sleep(2)
+
+
+def recently_resumed():
+    if os.path.exists(SUSPENDING_FLAG):
+        return True
+    try:
+        with open(RESUME_STAMP, "r", encoding="utf-8") as f:
+            ts = float(f.read().strip())
+        return (boottime() - ts) < RESUME_GRACE_SEC
+    except Exception:
+        return False
+
+
+def main():
+    dev = find_pwrkey_dev()
+    if not dev:
+        print("gts9-smart-pwrkey: pmic_pwrkey input device not found", file=sys.stderr)
+        sys.exit(1)
+
+    t = threading.Thread(target=psm_monitor_loop, daemon=True)
+    t.start()
+
+    print(f"gts9-smart-pwrkey: watching {dev}", flush=True)
+    fd = os.open(dev, os.O_RDONLY)
+    down_mono = None
+    down_wall = None
+    down_was_blanked = False
+
+    while True:
+        buf = os.read(fd, EVENT_SIZE)
+        if len(buf) < EVENT_SIZE:
+            continue
+        _sec, _usec, etype, code, value = struct.unpack(EVENT_FMT, buf)
+        if etype != EV_KEY or code != KEY_POWER:
+            continue
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+
+        if value == 1:
+            if recently_resumed():
+                down_mono = None
+                continue
+            with _state_lock:
+                down_was_blanked = (_psm != 0) or ((now_mono - _last_woke_from_blank) < WAKE_FROM_BLANK_GRACE_SEC)
+            down_mono = now_mono
+            down_wall = now_wall
+        elif value == 0 and down_mono is not None:
+            held = now_mono - down_mono
+            wall_gap = now_wall - down_wall
+            was_blanked = down_was_blanked
+            down_mono = None
+            down_wall = None
+            down_was_blanked = False
+
+            if recently_resumed() or wall_gap > held + 0.8:
+                continue
+            if held >= LONG_PRESS_SEC:
+                continue
+
+            with _state_lock:
+                just_woke = (_psm != 0) or ((now_mono - _last_woke_from_blank) < WAKE_FROM_BLANK_GRACE_SEC)
+
+            if was_blanked or just_woke:
+                print("gts9-smart-pwrkey: screen was blanked -> keeping awake (no suspend)", flush=True)
+                set_power_save_mode_on()
+            else:
+                print("gts9-smart-pwrkey: screen active -> suspending (s2idle)", flush=True)
+                subprocess.Popen(
+                    ["systemctl", "suspend"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
+if __name__ == "__main__":
+    main()
